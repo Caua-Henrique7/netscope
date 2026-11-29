@@ -7,9 +7,11 @@ import asyncio
 import sys
 
 from . import __version__
+from .diff import diff_scans, has_changes
 from .engine import run_scan
 from .ports import parse_ports
 from .safety import NOTICE, enforce_scope
+from .storage import Store
 from .targets import parse_targets
 from .utils import paint, use_color
 
@@ -65,6 +67,71 @@ def render_scan(scan: dict, color: bool = True) -> str:
     return "\n".join(lines)
 
 
+def render_history(scans: list[dict]) -> str:
+    if not scans:
+        return "Nenhum scan salvo ainda. Rode: netscope scan <alvo>"
+    header = ("ID", "DATA (UTC)", "NOME", "ALVOS", "UP", "PORTAS")
+    rows = [header]
+    for scan in scans:
+        targets = scan["targets"] or "-"
+        if len(targets) > 28:
+            targets = targets[:25] + "..."
+        rows.append((
+            str(scan["id"]),
+            scan["started_at"].replace("T", " ")[:19],
+            scan["name"] or "-",
+            targets,
+            str(scan["hosts_up"]),
+            str(scan["open_ports"]),
+        ))
+    widths = [max(len(row[i]) for row in rows) for i in range(len(header))]
+    return "\n".join(
+        "  ".join(cell.ljust(widths[i]) for i, cell in enumerate(row)).rstrip() for row in rows
+    )
+
+
+def render_diff(diff: dict, color: bool = True) -> str:
+    style = lambda text, *names: paint(text, *names, enabled=color)
+    a, b = diff["a"], diff["b"]
+    lines = [style(
+        f"diff: scan #{a['id']} ({a['started_at']})  ->  scan #{b['id']} ({b['started_at']})", "bold"
+    )]
+    for warning in diff["warnings"]:
+        lines.append(style(f"[!] {warning}", "yellow"))
+
+    if not has_changes(diff):
+        lines.append("")
+        lines.append(style("Nenhuma mudança.", "green"))
+        return "\n".join(lines)
+
+    for host in diff["new_hosts"]:
+        ports = ", ".join(str(p) for p in host["open_ports"]) or "nenhuma"
+        lines.append(style(f"\n+ HOST NOVO {host['ip']}", "bold", "green") + f"  portas: {ports}")
+    for host in diff["gone_hosts"]:
+        ports = ", ".join(str(p) for p in host["open_ports"]) or "nenhuma"
+        lines.append(style(f"\n- HOST SUMIU {host['ip']}", "bold", "red") + f"  portas antes: {ports}")
+    for host in diff["moved_hosts"]:
+        lines.append(style(
+            f"\n~ MESMA MÁQUINA, IP MUDOU: {host['old_ip']} -> {host['new_ip']}", "bold", "cyan"
+        ))
+        lines.append(style(f"    identidade: {host['asset_key']}", "dim"))
+        for port in host["opened"]:
+            lines.append(style(f"    + porta {port} aberta", "green"))
+        for port in host["closed"]:
+            lines.append(style(f"    - porta {port} fechada", "red"))
+        for change in host["changed"]:
+            lines.append(style(f"    ~ porta {change['port']}: {change['old']} -> {change['new']}", "yellow"))
+    for host in diff["changed_hosts"]:
+        lines.append(style(f"\n~ {host['ip']}", "bold"))
+        for port in host["opened"]:
+            lines.append(style(f"    + porta {port} aberta", "green"))
+        for port in host["closed"]:
+            lines.append(style(f"    - porta {port} fechada", "red"))
+        for change in host["changed"]:
+            lines.append(style(f"    ~ porta {change['port']}: {change['old']} -> {change['new']}", "yellow"))
+    return "\n".join(lines)
+
+
 def cmd_scan(args: argparse.Namespace) -> int:
     tokens = list(args.targets)
     if args.input_list:
@@ -91,7 +158,39 @@ def cmd_scan(args: argparse.Namespace) -> int:
         randomize=not args.no_randomize, show_progress=not quiet, log=log,
         meta={"name": args.name, "targets_input": tokens, "ports_spec": args.ports},
     ))
+
+    if not args.no_save:
+        store = Store(args.db)
+        scan_id = store.save_scan(scan)
+        store.close()
+        log(f"[+] Salvo como scan #{scan_id}")
+
     print(render_scan(scan, color=use_color()))
+    return 0
+
+
+def cmd_history(args: argparse.Namespace) -> int:
+    store = Store(args.db)
+    scans = store.list_scans(args.limit)
+    store.close()
+    print(render_history(scans))
+    return 0
+
+
+def cmd_show(args: argparse.Namespace) -> int:
+    store = Store(args.db)
+    scan = store.get_scan(args.scan)
+    store.close()
+    print(render_scan(scan, color=use_color()))
+    return 0
+
+
+def cmd_diff(args: argparse.Namespace) -> int:
+    store = Store(args.db)
+    old = store.get_scan(args.old)
+    new = store.get_scan(args.new)
+    store.close()
+    print(render_diff(diff_scans(old, new), color=use_color()))
     return 0
 
 
@@ -129,8 +228,26 @@ def build_parser() -> argparse.ArgumentParser:
     scan.add_argument("--allow-public", action="store_true",
                       help="permite escanear IP público (somente com autorização)")
     scan.add_argument("--name", help="rótulo para este scan")
+    scan.add_argument("--no-save", action="store_true", help="não salva este scan no histórico")
+    scan.add_argument("--db", metavar="CAMINHO", help="banco SQLite (padrão ~/.netscope/netscope.db)")
     scan.add_argument("-q", "--quiet", action="store_true", help="sem mensagens de progresso")
     scan.set_defaults(func=cmd_scan)
+
+    history = sub.add_parser("history", help="lista os scans salvos")
+    history.add_argument("-n", "--limit", type=int, default=50, help="quantos scans listar")
+    history.add_argument("--db", metavar="CAMINHO")
+    history.set_defaults(func=cmd_history)
+
+    show = sub.add_parser("show", help="mostra um scan salvo")
+    show.add_argument("scan", help="id do scan, 'last' ou 'prev'")
+    show.add_argument("--db", metavar="CAMINHO")
+    show.set_defaults(func=cmd_show)
+
+    diff = sub.add_parser("diff", help="compara dois scans salvos")
+    diff.add_argument("old", help="scan mais antigo: id, 'last' ou 'prev'")
+    diff.add_argument("new", help="scan mais novo: id, 'last' ou 'prev'")
+    diff.add_argument("--db", metavar="CAMINHO")
+    diff.set_defaults(func=cmd_diff)
 
     return parser
 
